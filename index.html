@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Alpha Trading Hub</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script>tailwind.config={darkMode:'class'}</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.3.1/umd/react.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.3.1/umd/react-dom.production.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.26.4/babel.min.js"></script>
+<style type="text/tailwindcss">
+.card{@apply rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4}
+.in{@apply w-full rounded-xl bg-slate-100 dark:bg-slate-800 px-3 py-2}
+.btn{@apply rounded-xl bg-blue-600 text-white font-semibold px-4 py-2 disabled:opacity-40}
+.pill{@apply rounded-full px-3 py-1 text-sm bg-slate-200 dark:bg-slate-800}
+.on{@apply !bg-blue-600 !text-white}
+</style>
+</head>
+<body class="bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 tabular-nums">
+<div id="root"></div>
+<script type="text/babel">
+const {useState,useEffect,useRef}=React;
+const MARKETS=[['R_10','Volatility 10',3],['1HZ10V','Volatility 10 (1s)',2],['1HZ25V','Volatility 25 (1s)',2],['R_50','Volatility 50',4],['R_75','Volatility 75',4],['R_100','Volatility 100',2],['1HZ100V','Volatility 100 (1s)',2]];
+const REST='https://api.derivws.com/trading/v1/options';
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+const digitOf=(q,pip)=>+Number(q).toFixed(pip).slice(-1);
+
+// WebSocket service: reconnect with backoff, keepalive, 8 requests/s throttle
+class Conn{
+  constructor(getUrl,onMsg,onOpen,onState){Object.assign(this,{getUrl,onMsg,onOpen,onState,id:0,n:0,wait:new Map(),chain:Promise.resolve()});this.open()}
+  async open(){
+    if(this.dead)return;
+    try{
+      const ws=this.ws=new WebSocket(await this.getUrl());
+      ws.onopen=()=>{this.n=0;this.onState('online');this.ping=setInterval(()=>this.send({ping:1}).catch(()=>{}),30000);Promise.resolve(this.onOpen(this)).catch(e=>this.onState(e.message))};
+      ws.onmessage=e=>{const m=JSON.parse(e.data),p=this.wait.get(m.req_id);if(p){this.wait.delete(m.req_id);m.error?p[1](new Error(m.error.message)):p[0](m)}this.onMsg(m)};
+      ws.onclose=()=>this.retry();
+    }catch(e){this.onState(e.message);this.retry()}
+  }
+  retry(){clearInterval(this.ping);this.wait.forEach(p=>p[1](new Error('Connection lost. Check Deriv reports for open trades.')));this.wait.clear();if(this.dead)return;this.onState('reconnecting');setTimeout(()=>this.open(),Math.min(15000,1000*2**this.n++))}
+  send(msg){
+    const slot=this.chain=this.chain.then(()=>sleep(125));
+    return slot.then(()=>new Promise((res,rej)=>{
+      if(this.ws?.readyState!==1)return rej(new Error('Not connected'));
+      const req_id=++this.id;this.wait.set(req_id,[res,rej]);this.ws.send(JSON.stringify({...msg,req_id}));
+      setTimeout(()=>{if(this.wait.delete(req_id))rej(new Error('Request timed out'))},12000);
+    }));
+  }
+  close(){this.dead=true;this.ws?.close()}
+}
+
+function App(){
+  const [dark,setDark]=useState(true),[brand,setBrand]=useState('Alpha Trading Hub'),[menu,setMenu]=useState(false),[acctOpen,setAcctOpen]=useState(false);
+  const [paper,setPaper]=useState(true),[api,setApi]=useState('new'),[appId,setAppId]=useState('35iDI2rm2h3A1WkJ6Y0uS'),[token,setToken]=useState('');
+  const [accounts,setAccounts]=useState([]),[acct,setAcct]=useState(null),[armed,setArmed]=useState(false),[status,setStatus]=useState('simulated'),[err,setErr]=useState('');
+  const [tab,setTab]=useState('Analysis Tool'),[sym,setSym]=useState('R_10'),[N,setN]=useState(500);
+  const [,setFrame]=useState(0),data=useRef({}),acctRef=useRef(null),open=useRef(new Map()),stopFlag=useRef(false);
+  const [running,setRunning]=useState(false),[log,setLog]=useState([]),[fast,setFast]=useState(false);
+  const [cfg,setCfg]=useState({stake:1,duration:1,runs:5,tp:10,sl:10,mart:1});
+  const [bulk,setBulk]=useState(false),[over,setOver]=useState(2),[under,setUnder]=useState(7),[match,setMatch]=useState(5),[lock,setLock]=useState(true),[mode,setMode]=useState('Over / Under');
+  const [bot,setBot]=useState('DIGITEVEN'),[pair,setPair]=useState('Even + Odd');
+  const draw=()=>setFrame(f=>f+1);
+  useEffect(()=>{document.documentElement.classList.toggle('dark',dark)},[dark]);
+  useEffect(()=>{ // OAuth return (legacy apps)
+    const q=new URLSearchParams(location.search);
+    if(q.get('token1')){setApi('legacy');setToken(q.get('token1'));setPaper(false);history.replaceState(null,'',location.pathname);setMenu(true)}
+  },[]);
+
+  const push=(s,q,pip)=>{const d=data.current[s];if(!d)return;d.price=q.toFixed(pip);d.digits=[...d.digits,digitOf(q,pip)].slice(-N);d.seq++;draw()};
+
+  // market data: simulated or live
+  useEffect(()=>{
+    data.current={};
+    MARKETS.forEach(([s,,pip],i)=>data.current[s]={digits:[],price:'—',pip,seq:0,q:1000*(i+1)});
+    if(paper){
+      setStatus('simulated');
+      const step=(s,d)=>{d.q+=(Math.random()-.5)*2;push(s,d.q,d.pip)};
+      MARKETS.forEach(([s,,pip])=>{const d=data.current[s];for(let i=0;i<N;i++){d.q+=(Math.random()-.5)*2;d.digits.push(digitOf(d.q,pip))}d.price=d.q.toFixed(pip)});
+      let k=0;const t=setInterval(()=>{k++;Object.entries(data.current).forEach(([s,d])=>{if(s.startsWith('1HZ')||k%2===0)step(s,d)})},1000);
+      draw();return()=>clearInterval(t);
+    }
+    if(api==='legacy'&&!appId){setStatus('Enter your App ID in the menu');return}
+    const url=api==='new'?REST+'/ws/public':`wss://ws.derivws.com/websockets/v3?app_id=${appId}`;
+    const history_=async(c,s,tries=0)=>{
+      try{const m=await c.send({ticks_history:s,count:N,end:'latest',style:'ticks',subscribe:1});const d=data.current[s];d.pip=m.pip_size??d.pip;d.digits=m.history.prices.map(p=>digitOf(p,d.pip));d.price=Number(m.history.prices.at(-1)).toFixed(d.pip);draw()}
+      catch(e){if(tries<3&&!c.dead){await sleep(1500*(tries+1));return history_(c,s,tries+1)}setErr(`${s}: ${e.message}`)}
+    };
+    const c=new Conn(()=>url,m=>{if(m.tick)push(m.tick.symbol,Number(m.tick.quote),m.tick.pip_size??data.current[m.tick.symbol].pip)},c=>{MARKETS.forEach(([s])=>history_(c,s))},setStatus);
+    return()=>c.close();
+  },[paper,N,api,appId]);
+
+  // accounts and authenticated socket
+  const rest=async(path,method='GET')=>{const r=await fetch(REST+path,{method,headers:{Authorization:'Bearer '+token,'Deriv-App-ID':appId}});const j=await r.json();if(!r.ok)throw new Error(j.errors?.[0]?.message||'Deriv rejected the request ('+r.status+')');return j.data};
+  const connect=async()=>{
+    setErr('');stopFlag.current=true;
+    if(!appId||!token)return setErr('Enter both an App ID and a token.');
+    try{
+      if(api==='new'){
+        const list=(await rest('/accounts')).map(a=>({id:a.account_id,real:a.account_type!=='demo',balance:+a.balance,currency:a.currency}));
+        setAccounts(list);setAcct(list.find(a=>!a.real)||list[0]);
+      }else setAcct({id:'legacy',real:null,balance:0,currency:''});
+      setPaper(false);setMenu(false);
+    }catch(e){setErr(e.message)}
+  };
+  useEffect(()=>{
+    setArmed(false);
+    if(paper||!acct)return;
+    const c=new Conn(
+      async()=>api==='new'?(await rest(`/accounts/${acct.id}/otp`,'POST')).url:`wss://ws.derivws.com/websockets/v3?app_id=${appId}`,
+      m=>{
+        if(m.balance)setAcct(a=>a&&({...a,balance:+m.balance.balance,currency:m.balance.currency}));
+        const p=m.proposal_open_contract;
+        if(p?.is_sold){open.current.get(p.contract_id)?.(p);open.current.delete(p.contract_id)}
+      },
+      async c=>{
+        if(api==='legacy'){const {authorize:a}=await c.send({authorize:token});setAcct(x=>({...x,real:!a.is_virtual,currency:a.currency}))}
+        await c.send({balance:1,subscribe:1});
+        for(const id of open.current.keys())await c.send({proposal_open_contract:1,contract_id:id,subscribe:1});
+      },e=>{if(e!=='online')setErr('Account socket: '+e);else setErr('')});
+    acctRef.current=c;
+    return()=>{stopFlag.current=true;c.close();acctRef.current=null};
+  },[paper,acct?.id]);
+
+  const [sim,setSim]=useState(10000);
+  const real=!paper&&acct?.real===true;
+  const balance=paper?sim:acct?.balance;
+  const currency=paper?'USD':acct?.currency||'USD';
+
+  const label=(t,b)=>({DIGITEVEN:'Even',DIGITODD:'Odd',DIGITOVER:'Over '+b,DIGITUNDER:'Under '+b,DIGITMATCH:'Match '+b}[t]);
+  const wins=(t,b,d)=>({DIGITEVEN:d%2===0,DIGITODD:d%2===1,DIGITOVER:d>b,DIGITUNDER:d<b,DIGITMATCH:d===b}[t]);
+  const chance=(t,b)=>t==='DIGITOVER'?(9-b)/10:t==='DIGITUNDER'?b/10:t==='DIGITMATCH'?.1:.5;
+
+  async function trade(s,leg,stake,dur){
+    const row={type:label(leg.type,leg.barrier),stake};
+    if(paper){
+      const d=data.current[s],start=d.seq,entry=d.price;
+      setSim(v=>v-stake);
+      while(data.current[s]===d&&d.seq<start+dur)await sleep(150);
+      if(data.current[s]!==d){setSim(v=>v+stake);throw new Error('Data feed changed; paper trade cancelled.')}
+      const exit=d.price,payout=wins(leg.type,leg.barrier,d.digits.at(-1))?+(stake*.95/chance(leg.type,leg.barrier)).toFixed(2):0;
+      setSim(v=>v+payout);
+      return {...row,id:'P'+Math.random().toString(36).slice(2,8),entry,exit,payout,pl:payout-stake};
+    }
+    const c=acctRef.current;
+    const {proposal}=await c.send({proposal:1,amount:stake,basis:'stake',contract_type:leg.type,currency,duration:dur,duration_unit:'t',[api==='new'?'underlying_symbol':'symbol']:s,...(leg.barrier!=null&&{barrier:String(leg.barrier)})});
+    if(stopFlag.current)throw new Error('Stopped before buying.');
+    const {buy}=await c.send({buy:proposal.id,price:stake}); // never retried: avoids double purchases
+    const done=new Promise(r=>open.current.set(buy.contract_id,r));
+    await c.send({proposal_open_contract:1,contract_id:buy.contract_id,subscribe:1});
+    const p=await done,pl=Number(p.profit);
+    return {...row,id:buy.contract_id,entry:p.entry_spot??p.entry_tick,exit:p.exit_spot??p.exit_tick,payout:+buy.buy_price+pl,pl};
+  }
+
+  async function run(s,legs,o={}){
+    if(running)return;
+    const c={...cfg,...o},runs=Math.min(20,Math.max(1,c.runs|0)),mart=Math.min(3,Math.max(1,+c.mart||1));
+    if(!paper&&!acct)return setErr('Connect an account, or turn on Paper mode.');
+    if(real&&!armed)return setErr('Tick the real-money box above before trading.');
+    if(!(c.stake>0)||!data.current[s].digits.length)return setErr('Enter a stake and wait for tick data.');
+    setErr('');setRunning(true);stopFlag.current=false;
+    let net=0,stake=+c.stake;
+    const one=async()=>{
+      const res=await Promise.allSettled(legs.map(l=>trade(s,l,+stake.toFixed(2),+c.duration)));
+      let sum=0;res.forEach(r=>{if(r.status==='fulfilled'){sum+=r.value.pl;setLog(x=>[r.value,...x])}else{stopFlag.current=true;setErr(r.reason.message)}});
+      net+=sum;return sum;
+    };
+    if(bulk){await Promise.all(Array.from({length:runs},one))} // all at once: TP, SL and martingale do not apply
+    else for(let i=0;i<runs&&!stopFlag.current;i++){
+      const r=await one();
+      if((c.tp>0&&net>=c.tp)||(c.sl>0&&net<=-c.sl))break;
+      stake=r<0?stake*mart:+c.stake;
+      await sleep(fast?100:1500);
+    }
+    setRunning(false);
+  }
+
+  const pct=(arr,f)=>arr.length?100*arr.filter(f).length/arr.length:0;
+  const d=data.current[sym]||{digits:[],price:'—'};
+  const freq=[...Array(10)].map((_,i)=>pct(d.digits,x=>x===i));
+  const hi=Math.max(...freq),lo=Math.min(...freq),even=pct(d.digits,x=>x%2===0);
+  const total=log.reduce((a,r)=>({s:a.s+r.stake,p:a.p+r.payout,n:a.n+r.pl,w:a.w+(r.pl>0)}),{s:0,p:0,n:0,w:0});
+
+  const field=(k,name,step=1)=><label className="text-xs text-slate-500">{name}<input type="number" inputMode="decimal" min="0" step={step} className="in text-base text-slate-900 dark:text-white" value={cfg[k]} onChange={e=>setCfg({...cfg,[k]:e.target.value})}/></label>;
+  const pills=(list,v,set)=><div className="flex gap-2 overflow-x-auto">{list.map(x=><button key={x} onClick={()=>set(x)} className={'pill whitespace-nowrap '+(v===x?'on':'')}>{x}</button>)}</div>;
+  const grid=(name,from,v,set)=><div><p className="text-sm mb-1">{name}</p><div className="grid grid-cols-9 gap-1">{[...Array(9)].map((_,i)=>i+from).map(n=><button key={n} onClick={()=>set(n)} className={'pill !px-0 '+(v===n?'on':'')}>{n}</button>)}</div></div>;
+  const stream=(digits,n)=><div className="flex flex-wrap gap-1">{digits.slice(-n).map((x,i)=><span key={i} className={'w-6 h-6 grid place-items-center rounded-full text-xs text-white '+(x%2?'bg-red-500':'bg-emerald-600')}>{x}</span>)}</div>;
+  const market=<select className="in" value={sym} onChange={e=>setSym(e.target.value)}>{MARKETS.map(m=><option key={m[0]} value={m[0]}>{m[1]}</option>)}</select>;
+
+  const signal=s=>{
+    const ds=data.current[s]?.digits||[];
+    let options;
+    if(mode==='Even / Odd')options=[{type:'DIGITEVEN'},{type:'DIGITODD'}];
+    else if(mode==='Digit Match')options=(lock?[match]:[0,1,2,3,4,5,6,7,8,9]).map(barrier=>({type:'DIGITMATCH',barrier}));
+    else options=[...(lock?[over]:[1,2,3,4,5,6,7]).map(barrier=>({type:'DIGITOVER',barrier})),...(lock?[under]:[2,3,4,5,6,7,8]).map(barrier=>({type:'DIGITUNDER',barrier}))];
+    const best=options.map(o=>{const hit=pct(ds,x=>wins(o.type,o.barrier,x));return {...o,hit,edge:hit-100*chance(o.type,o.barrier)}}).sort((a,b)=>b.edge-a.edge)[0];
+    return {...best,ds,ready:ds.length>=N*.9&&best.edge>=3};
+  };
+
+  return <div className="max-w-3xl mx-auto pb-32 px-3" style={{paddingTop:'env(safe-area-inset-top)'}}>
+    <header className="flex items-center gap-3 py-3">
+      <button aria-label="Menu" className="text-2xl" onClick={()=>setMenu(!menu)}>☰</button>
+      <b className="flex-1 truncate"><span className="text-blue-600">▲</span> {brand}</b>
+      <button className="pill text-left" onClick={()=>setAcctOpen(!acctOpen)}>
+        <span className="block text-[11px]">{paper?'Paper account':!acct?'Not connected':real?'Real account':'Demo account'} ▾</span>
+        <b>{balance!=null?balance.toFixed(2)+' '+currency:'—'}</b>
+      </button>
+    </header>
+    {acctOpen&&<div className="card mb-2 space-y-2">
+      {accounts.map(a=><button key={a.id} className={'pill block w-full '+(acct?.id===a.id?'on':'')} onClick={()=>{setAcct(a);setPaper(false);setAcctOpen(false)}}>{a.real?'Real':'Demo'} {a.id}</button>)}
+      {!accounts.length&&<button className="btn w-full" onClick={()=>{setMenu(true);setAcctOpen(false)}}>Connect Deriv account</button>}
+    </div>}
+    {menu&&<div className="card mb-3 space-y-2">
+      <label className="flex justify-between">Simulation / Paper mode<input type="checkbox" checked={paper} onChange={e=>{stopFlag.current=true;setPaper(e.target.checked)}}/></label>
+      <label className="flex justify-between">Dark theme<input type="checkbox" checked={dark} onChange={e=>setDark(e.target.checked)}/></label>
+      <input aria-label="Brand name" className="in" value={brand} onChange={e=>setBrand(e.target.value)}/>
+      <select className="in" value={api} onChange={e=>{setApi(e.target.value);setAcct(null);setAccounts([])}}><option value="new">Current Deriv API (personal access token)</option><option value="legacy">Legacy API (app_id and API token)</option></select>
+      <input className="in" placeholder="App ID" value={appId} onChange={e=>setAppId(e.target.value.trim())}/>
+      <input className="in" type="password" placeholder="API token" value={token} onChange={e=>setToken(e.target.value.trim())}/>
+      <button className="btn w-full" onClick={connect}>Connect account</button>
+      {api==='legacy'&&<button className="pill w-full" disabled={!appId} onClick={()=>location.href=`https://oauth.deriv.com/oauth2/authorize?app_id=${appId}`}>Log in with Deriv (OAuth)</button>}
+      <p className="text-xs text-slate-500">Your token stays in this page’s memory and is not saved. Start with a demo account.</p>
+    </div>}
+    {real&&<label className="block rounded-xl bg-red-600 text-white p-3 mb-2 font-semibold"><input type="checkbox" className="mr-2" checked={armed} onChange={e=>setArmed(e.target.checked)}/>REAL account. I understand trades use real money.</label>}
+    <p className="text-xs text-slate-500 mb-2">Data: {status}</p>
+    {err&&<p role="alert" className="card !border-red-500 text-red-500 mb-2 text-sm">{err}</p>}
+    <nav className="mb-3">{pills(['Analysis Tool','Pro Hedge','Signals','Bot Runner'],tab,setTab)}</nav>
+
+    {tab==='Analysis Tool'&&<div className="space-y-3">
+      <div className="card space-y-3">
+        <div className="flex gap-2">{market}<select aria-label="Ticks" className="in !w-32" value={N} onChange={e=>setN(+e.target.value)}>{[100,500,1000,5000].map(n=><option key={n} value={n}>{n} ticks</option>)}</select></div>
+        <div className="text-center"><p className="text-xs text-slate-500">Current tick</p><p className="text-4xl font-bold">{d.price}</p></div>
+        <div className="grid grid-cols-5 gap-2">{freq.map((f,i)=><div key={i} className={'aspect-square max-w-24 w-full mx-auto rounded-full border-4 flex flex-col items-center justify-center '+(f===hi?'border-teal-500 text-teal-500':f===lo?'border-orange-500 text-orange-500':'border-slate-300 dark:border-slate-700')+(d.digits.at(-1)===i?' bg-blue-600/20':'')}><b className="text-xl">{i}</b><span className="text-[11px]">{f.toFixed(1)}%</span></div>)}</div>
+        <div className="flex rounded-full overflow-hidden text-xs text-white text-center"><div className="bg-emerald-600 py-1" style={{width:even+'%'}}>Even {even.toFixed(1)}%</div><div className="bg-red-500 py-1 flex-1">Odd {(100-even).toFixed(1)}%</div></div>
+        {stream(d.digits,20)}
+      </div>
+      <div className="card !rounded-t-3xl space-y-3">
+        <div className="grid grid-cols-3 gap-2">{field('stake','Stake',.35)}{field('duration','Ticks')}{field('runs','Runs (max 20)')}</div>
+        <label className="flex justify-between text-sm">Bulk trades (buy all runs at once)<input type="checkbox" checked={bulk} onChange={e=>setBulk(e.target.checked)}/></label>
+        {grid('Over barrier',0,over,setOver)}{grid('Under barrier',1,under,setUnder)}
+        <div className="grid grid-cols-2 gap-2">{[['DIGITEVEN'],['DIGITODD'],['DIGITOVER',over],['DIGITUNDER',under]].map(([type,barrier])=><button key={type} className="btn" disabled={running} onClick={()=>run(sym,[{type,barrier}],{mart:1,tp:0,sl:0})}>Buy {label(type,barrier)}</button>)}</div>
+      </div>
+    </div>}
+
+    {tab==='Signals'&&<div className="space-y-3">
+      {pills(['Even / Odd','Over / Under','Digit Match'],mode,setMode)}
+      {mode!=='Even / Odd'&&<div className="card space-y-3">
+        <label className="flex justify-between font-semibold">{lock?'Locked: using your barriers':'Auto: app picks each market’s barrier'}<input type="checkbox" checked={lock} onChange={e=>setLock(e.target.checked)}/></label>
+        {mode==='Over / Under'?<>{grid('Over barrier',0,over,setOver)}{grid('Under barrier',1,under,setUnder)}</>:<div>{pills([0,1,2,3,4,5,6,7,8,9],match,setMatch)}</div>}
+      </div>}
+      <p className="text-xs text-amber-600">Hit rates describe past ticks. They do not predict the next digit.</p>
+      {MARKETS.map(([s,name])=>{const g=signal(s);return <div key={s} className="card space-y-2">
+        <div className="flex justify-between items-center"><b><span className="inline-block w-2 h-2 rounded-full bg-emerald-500 mr-2"/>{name} <small className="text-slate-500">{s}</small></b>
+          {g.ready?<span className="pill !bg-teal-600 text-white font-bold uppercase">{label(g.type,g.barrier)}</span>:<span className="pill flex items-center gap-1"><i className="w-3 h-3 border-2 border-blue-500 border-t-transparent rounded-full motion-safe:animate-spin"/>SCANNING {g.ds.length}/{N}</span>}</div>
+        <p>{g.ready?'Enter now':'Wait to enter'}, <b>{g.hit.toFixed(0)}%</b> <span className="text-sm text-slate-500">for {label(g.type,g.barrier)} (chance {(100*chance(g.type,g.barrier)).toFixed(0)}%), {cfg.runs} runs</span></p>
+        {stream(g.ds,14)}
+        <button className="btn w-full" disabled={running||!g.ready} onClick={()=>{setSym(s);run(s,[{type:g.type,barrier:g.barrier}])}}>Run this signal</button>
+      </div>})}
+    </div>}
+
+    {(tab==='Bot Runner'||tab==='Pro Hedge')&&<div className="space-y-3">
+      <div className="card space-y-3">
+        {market}
+        {tab==='Bot Runner'?<select className="in" value={bot} onChange={e=>setBot(e.target.value)}><option value="DIGITEVEN">Even</option><option value="DIGITODD">Odd</option><option value="DIGITOVER">Over {over}</option><option value="DIGITUNDER">Under {under}</option><option value="DIGITMATCH">Match {match}</option></select>
+        :<>{pills(['Even + Odd','Over + Under'],pair,setPair)}{pair==='Over + Under'&&<>{grid('Over barrier',0,over,setOver)}{grid('Under barrier',1,under,setUnder)}</>}<p className="text-xs text-amber-600">A hedge buys both sides. Payouts include Deriv’s margin, so covering every outcome loses money over time.</p></>}
+        <div className="grid grid-cols-3 gap-2">{field('stake','Stake',.35)}{field('duration','Ticks')}{field('runs','Max runs')}{field('tp','Take profit')}{field('sl','Stop loss')}{field('mart','Martingale',.1)}</div>
+        {cfg.mart>1&&<p className="text-sm text-red-500">Martingale raises the stake after each loss and can drain your account quickly. Up to {Array.from({length:Math.min(20,cfg.runs|0)},(_,i)=>cfg.stake*Math.min(3,cfg.mart)**i).reduce((a,b)=>a+b,0).toFixed(2)} {currency} could be staked per leg.</p>}
+        <button className="btn w-full" disabled={running} onClick={()=>run(sym,tab==='Bot Runner'?[{type:bot,barrier:{DIGITOVER:over,DIGITUNDER:under,DIGITMATCH:match}[bot]}]:pair==='Even + Odd'?[{type:'DIGITEVEN'},{type:'DIGITODD'}]:[{type:'DIGITOVER',barrier:over},{type:'DIGITUNDER',barrier:under}])}>Start</button>
+      </div>
+      <div className="card grid grid-cols-3 gap-2 text-sm">{[['Total stake',total.s.toFixed(2)],['Total payout',total.p.toFixed(2)],['Runs',log.length],['Won / lost',total.w+' / '+(log.length-total.w)],['Net P/L',total.n.toFixed(2)]].map(([k,v])=><div key={k}><p className="text-slate-500 text-xs">{k}</p><b>{v}</b></div>)}</div>
+      <div className="card overflow-x-auto"><table className="w-full text-xs whitespace-nowrap"><thead><tr>{['Contract ID','Type','Entry / exit','Stake','Payout','P/L'].map(h=><th key={h} className="text-left p-1">{h}</th>)}</tr></thead><tbody>{log.map(r=><tr key={r.id}><td className="p-1">{r.id}</td><td>{r.type}</td><td>{r.entry} / {r.exit}</td><td>{r.stake.toFixed(2)}</td><td>{r.payout.toFixed(2)}</td><td className={r.pl>0?'text-emerald-500':'text-red-500'}>{r.pl.toFixed(2)}</td></tr>)}</tbody></table>{!log.length&&<p className="text-sm text-slate-500 pt-2">No trades yet. Press Start to place one.</p>}</div>
+    </div>}
+
+    <footer className="fixed bottom-0 inset-x-0 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 rounded-t-3xl p-3" style={{paddingBottom:'calc(.75rem + env(safe-area-inset-bottom))'}}>
+      <div className="max-w-3xl mx-auto flex items-center gap-3">
+        <button className={'btn flex-1 '+(running?'!bg-red-600':'')} onClick={()=>{if(running)stopFlag.current=true;else{const g=signal(sym);run(sym,[{type:g.type,barrier:g.barrier}])}}}>{running?'Stop':'Run '+label(signal(sym).type,signal(sym).barrier)+' on '+sym}</button>
+        <button className="pill" onClick={()=>setFast(!fast)}>Execution: {fast?'FAST':'NORMAL'}</button>
+        <b className={total.n<0?'text-red-500':'text-emerald-500'}>{total.n>=0?'+':''}{total.n.toFixed(2)}</b>
+      </div>
+    </footer>
+  </div>;
+}
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
